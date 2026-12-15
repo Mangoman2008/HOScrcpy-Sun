@@ -134,7 +134,8 @@ public class PhoneWindow extends JFrame {
         int chromeH = titleH + navBarH;
         int startCW = Math.max(1, resizeStartBounds.width - pad * 2);
         int startCH = Math.max(1, resizeStartBounds.height - pad * 2 - chromeH);
-        double aspect = (double) startCW / startCH;
+        double aspect = (lastSrcW > 0 && lastSrcH > 0)
+                ? (double) lastSrcW / lastSrcH : (double) startCW / startCH;
         double sx = ((resizeDir & 8) != 0) ? (startCW + dx) / (double) startCW
                  : ((resizeDir & 4) != 0 ? (startCW - dx) / (double) startCW : 1.0);
         double sy = ((resizeDir & 2) != 0) ? (startCH + dy) / (double) startCH
@@ -433,7 +434,7 @@ public class PhoneWindow extends JFrame {
             if (im.getWidth() != lastSrcW || im.getHeight() != lastSrcH) {
                 lastSrcW = im.getWidth();
                 lastSrcH = im.getHeight();
-                onOrientationChanged();
+                fitToContent();
             }
             // 只有"画面引用变了"或"缓存尺寸变了"才重绘：不做无意义的重绘（省 EDT，触摸更跟手）
             if (im != cachedSrcRef || panel.getWidth() != cachedW || panel.getHeight() != cachedH) {
@@ -582,7 +583,8 @@ public class PhoneWindow extends JFrame {
         default void onInputMode(String m) { }
         default String currentInputMode() { return null; }
         default void onNavBarChanged(boolean on) { }
-        default void onHdcKill() { }
+        default boolean isNavGestureOn() { return true; }
+        default void onNavGestureChanged(boolean on) { }
     }
     private MenuActions menuActions;
     public void setMenuActions(MenuActions a) { menuActions = a; }
@@ -688,12 +690,16 @@ public class PhoneWindow extends JFrame {
             if (menuActions != null) menuActions.onNavBarChanged(navItem.isSelected());
         });
         pm.add(navItem);
+        JCheckBoxMenuItem navGestureItem = new JCheckBoxMenuItem("三大金刚用手势",
+                menuActions == null || menuActions.isNavGestureOn());
+        navGestureItem.setToolTipText("开=模拟返回/桌面手势（快）；关=改用系统按键事件（三键导航设备用）");
+        navGestureItem.addActionListener(a -> {
+            if (menuActions != null) menuActions.onNavGestureChanged(navGestureItem.isSelected());
+        });
+        pm.add(navGestureItem);
         JMenuItem dis = new JMenuItem("断开镜像");
         dis.addActionListener(a -> { if (menuActions != null) menuActions.onDisconnect(); });
         pm.add(dis);
-        JMenuItem hdc = new JMenuItem("断开 hdc（停服务/释放端口）");
-        hdc.addActionListener(a -> { if (menuActions != null) menuActions.onHdcKill(); });
-        pm.add(hdc);
         pm.addSeparator();
         JMenuItem back = new JMenuItem("回到主窗口");
         back.addActionListener(a -> close());
@@ -729,6 +735,35 @@ public class PhoneWindow extends JFrame {
     private int calcW(int h, int srcW, int srcH) {
         double ar = srcH <= 0 ? 0.5 : (double) srcW / srcH;
         return (int) (h * ar);
+    }
+
+    /** 画面比例变化（折叠屏单/双/三屏、转屏）时，窗口按新比例自适应 */
+    private void fitToContent() {
+        try {
+            java.awt.Rectangle b = getBounds();
+            int srcW = Math.max(1, lastSrcW), srcH = Math.max(1, lastSrcH);
+            java.awt.Dimension sc = Toolkit.getDefaultToolkit().getScreenSize();
+            int chromeH = plain ? (titleH + navBarH) : (navBarH + 24);
+            int maxW = Math.max(200, sc.width - 80);
+            int maxH = Math.max(240, sc.height - 90 - chromeH - pad * 2);
+            double ar = srcW / (double) srcH;
+            int contentH = Math.min(Math.max(MIN_H, b.height - chromeH - pad * 2), maxH);
+            int contentW = (int) Math.round(contentH * ar);
+            if (contentW > maxW) {
+                contentW = maxW;
+                contentH = (int) Math.round(contentW / ar);
+            }
+            int winW = contentW + pad * 2;
+            int winH = contentH + chromeH + pad * 2;
+            int cx = b.x + b.width / 2, cy = b.y + b.height / 2;
+            setBounds(cx - winW / 2, cy - winH / 2, winW, winH);
+            phoneH = contentH;
+            maxSidePx = Math.max(winW, winH);
+            invalidate(); validate(); repaint();
+            Log.info("PhoneWindow", "fit content " + srcW + "x" + srcH + " -> window " + winW + "x" + winH);
+        } catch (Throwable t) {
+            Log.info("PhoneWindow", "fitToContent failed: " + t);
+        }
     }
 
     /** 画面横竖切换：窗口按新比例重算（保持最长边不变，画面不被拉扁） */
@@ -1061,7 +1096,13 @@ public class PhoneWindow extends JFrame {
                 Shape oldClip = g2.getClip();
                 g2.setClip(new RoundRectangle2D.Float(0, 0, w, h, sp(3), sp(3)));
                 if (img != null) {
-                    g2.drawImage(img, 0, titleH, w, h - titleH - navBarH, null);
+                    // 按画面真实宽高比居中显示（折叠屏三态比例变化时不拉伸）
+                    int cw = w, ch = Math.max(1, h - titleH - navBarH);
+                    double ar = img.getWidth() / (double) Math.max(1, img.getHeight());
+                    int dw = cw, dh = (int) Math.round(cw / ar);
+                    if (dh > ch) { dh = ch; dw = (int) Math.round(ch * ar); }
+                    int dx = (cw - dw) / 2, dy = titleH + (ch - dh) / 2;
+                    g2.drawImage(img, dx, dy, dw, dh, null);
                 } else {
                     g2.setColor(new Color(0xF5F5F5));
                     g2.fillRect(0, titleH, w, h - titleH - navBarH);
@@ -1131,7 +1172,10 @@ public class PhoneWindow extends JFrame {
                             RenderingHints.VALUE_INTERPOLATION_BILINEAR);
                     hg.setRenderingHint(RenderingHints.KEY_RENDERING,
                             RenderingHints.VALUE_RENDER_SPEED);
-                    hg.drawImage(img, 0, 0, sw, sh, null);
+                    double ar2 = img.getWidth() / (double) Math.max(1, img.getHeight());
+                    int dw2 = sw, dh2 = (int) Math.round(sw / ar2);
+                    if (dh2 > sh) { dh2 = sh; dw2 = (int) Math.round(sh * ar2); }
+                    hg.drawImage(img, (sw - dw2) / 2, (sh - dh2) / 2, dw2, dh2, null);
                     hg.dispose();
                     cachedSrcRef = img;
                 }

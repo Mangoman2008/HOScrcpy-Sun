@@ -5,6 +5,8 @@ import com.huawei.hosscrcpy.api.HosRemoteDevice;
 import com.huawei.hosscrcpy.api.ScreenCapCallback;
 import utils.FfmpegDecoder;
 import utils.HdcUtil;
+import utils.agent.AgentDeploy;
+import utils.agent.AgentInput;
 import utils.KeyCodeUtil;
 import utils.ProcessExecutor;
 import utils.SettingUtil;
@@ -36,7 +38,18 @@ public class SunFrame extends JFrame {
 
     private static final String TAG = "SunFrame";
     /** 版本号：改界面/加功能时递增，便于区分 */
-    public static final String VERSION = "0.136.46-navfix";
+    public static final String VERSION = "0.136.75";
+
+    /** 命名配置：-Dsun.profile=20M → 45fps 上限 + 20Mbps 码率上限（标题显示 · 20M）。 */
+    private static String profileName() {
+        String p = System.getProperty("sun.profile", "").trim();
+        return p.isEmpty() ? "" : p;
+    }
+
+    private static String profileSuffix() {
+        String p = profileName();
+        return p.isEmpty() ? "" : " · " + p;
+    }
 
     private static final Color BG       = new Color(0x16181D);
     private static final Color BG_CARD  = new Color(0x1E2128);
@@ -85,7 +98,10 @@ public class SunFrame extends JFrame {
     private boolean reconnectTried = false;
     /** 调试/自动测试用（默认关，不影响正常使用）：
      *  -Dsun.connect=IP:PORT 启动即 tconn 该地址并自动进画面，方便命令行跑真机冒烟测试。 */
-    private final String debugConnect = System.getProperty("sun.connect", "").trim();
+    private final String debugConnect = normAddr(System.getProperty("sun.connect", ""));
+    /** 调试模式：关掉时隐藏结构树/校准/硬解/A-B/直连/上传日志/对齐等开发向功能 */
+    private boolean debugMode = false;
+    private final java.util.List<javax.swing.JComponent> debugOnly = new java.util.ArrayList<>();
     private final boolean debugPure = "true".equalsIgnoreCase(System.getProperty("sun.pure"));
     private volatile boolean autoStarted = false;
     private volatile boolean autoReconnecting = false;   // 断线自动重连进行中（用户操作时取消）
@@ -166,6 +182,7 @@ public class SunFrame extends JFrame {
     private final double[] fpsSmooth = new double[3];   // 3 秒滑动平均（显示用，避免数字乱跳）
     private int fpsSmoothIdx = 0;
     private volatile boolean useShellTouch = true;   // 触摸走 uitest uiInput（SDK 触摸 API 不可用时）
+    private volatile boolean agentTouchActive = false;   // 当前手势是否由设备端输入代理按下（流式 down/move/up）
     private volatile int pressX = 0, pressY = 0;
     private volatile int moveX = 0, moveY = 0;
     private volatile boolean movedFar = false;
@@ -257,7 +274,9 @@ public class SunFrame extends JFrame {
     }
 
     public SunFrame() {
-        super("HOScrcpy · 向日葵版  v" + VERSION);
+        super("HOScrcpy · 向日葵版  v" + VERSION + profileSuffix());
+        // 调试模式：prefs 或 -Dsun.debug=true 打开（默认关，隐藏开发向按钮）
+        debugMode = "1".equals(PREF.get("debugMode", "0")) || Boolean.getBoolean("sun.debug");
         // 授权：统一走"设备配对码"（和推流端 Sender 一致），不再用机器码
 
         prependHdcToPath();
@@ -302,7 +321,9 @@ public class SunFrame extends JFrame {
                         String p2p = findP2pPeer();
                         reconnected = false;
                         if (p2p != null) {
-                            reconnected = tconnOnce(hb, p2p + ":38387", "p2p tconn");
+                            String pport = portOf(PREF.get("lastConnectAddress", ""));
+                            Log.info(TAG, "p2p port = " + pport + " (from last address)");
+                            reconnected = tconnOnce(hb, p2p + ":" + pport, "p2p tconn");
                             if (reconnected) PREF.put("p2pPeer", p2p);
                         }
                         if (!reconnected) reconnected = autoReconnectLast(hb);
@@ -313,8 +334,9 @@ public class SunFrame extends JFrame {
                             // LAN 连不上时才看有没有 P2P 兜底（没装华为管家时这里返回 null）
                             String p2p = findP2pPeer();
                             if (p2p != null) {
-                                Log.info(TAG, "LAN 未连上，尝试 P2P 兜底 " + p2p);
-                                reconnected = tconnOnce(hb, p2p + ":38387", "p2p fallback");
+                                String pport = portOf(PREF.get("lastConnectAddress", ""));
+                                Log.info(TAG, "LAN 未连上，尝试 P2P 兜底 " + p2p + ":" + pport);
+                                reconnected = tconnOnce(hb, p2p + ":" + pport, "p2p fallback");
                                 if (reconnected) PREF.put("p2pPeer", p2p);
                             }
                         }
@@ -333,13 +355,6 @@ public class SunFrame extends JFrame {
         });
         setDefaultCloseOperation(EXIT_ON_CLOSE);
         startWindowGuard();
-        // 退出时自动断开 hdc（停止服务、释放端口），避免残留占用
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            try {
-                new utils.ProcessExecutor().callProcess("hdc kill", 4);
-                Log.info(TAG, "shutdown: hdc kill done");
-            } catch (Throwable ignored) { }
-        }, "hdc-exit"));
         addWindowListener(new java.awt.event.WindowAdapter() {
             @Override public void windowOpened(java.awt.event.WindowEvent e) { }
             @Override public void windowDeiconified(java.awt.event.WindowEvent e) { onWindowRestored(); }
@@ -352,6 +367,7 @@ public class SunFrame extends JFrame {
                 try { stopCaptureQuietly(); } catch (Throwable t) { Log.info(TAG, "close: stopCapture failed: " + t); }
                 try { savePrefs(); } catch (Throwable ignored) { }
                 if (ageTimer != null) ageTimer.stop();
+                try { AgentInput.shutdown(); } catch (Throwable ignored) { }
                 if (touchExec != null) touchExec.shutdownNow();
                 dispose();
                 System.exit(0);   // 确保进程退出、文件锁释放
@@ -406,22 +422,33 @@ public class SunFrame extends JFrame {
         qLabel.setForeground(FG_DIM);
         left.add(qLabel);
         qualityBox = new JComboBox<>(new String[]{"原始", "50%", "33%"});   // 实测：SDK 只认整数分频，75% 无效
-        qualityBox.setSelectedItem("50%");   // 默认 50%（658x1416）：实测最能稳住 60fps
+        qualityBox.setSelectedItem("50%");   // 默认 50%（658x1416）：分辨率减半，优先保连接稳定
         qualityBox.setPreferredSize(new Dimension(84, 32));
         qualityBox.setBackground(BG_HOVER);
         qualityBox.setForeground(FG);
         qualityBox.setBorder(BorderFactory.createLineBorder(LINE));
-        qualityBox.setToolTipText("画质/带宽：越低越跟手（改完自动重连生效）");
+        qualityBox.setToolTipText("画质/带宽：越低越跟手（改完立即重启采集生效）");
         Log.info(TAG, "默认画质 = " + qualityBox.getSelectedItem() + "（可手动切换 原始/50%/33%）");
         left.add(qualityBox);
 
         bitrateBox = new JComboBox<>(new String[]{"默认", "10M", "20M", "40M"});
-        bitrateBox.setSelectedItem("默认");
+        // 命名配置：-Dsun.profile=20M → 预选 20M（45fps 上限 + 20Mbps 码率上限）；否则保持默认 10M
+        bitrateBox.setSelectedItem("20M".equalsIgnoreCase(profileName()) ? "20M" : "10M");
         bitrateBox.setPreferredSize(new Dimension(76, 32));
         bitrateBox.setBackground(BG_HOVER);
         bitrateBox.setForeground(FG);
         bitrateBox.setBorder(BorderFactory.createLineBorder(LINE));
-        bitrateBox.setToolTipText("视频码率：弱网（WiFi 差）选 10M/20M 更稳；默认=SDK 30Mbps");
+        bitrateBox.setToolTipText("视频码率：10M/20M/40M，「默认」=SDK 30Mbps；改完立即重启采集生效");
+        // 恢复上次选择的画质/码率（切换后会重启程序，选择必须带过去；必须在挂监听之前设）
+        String savedQ = PREF.get("quality", "");
+        if (savedQ != null && (savedQ.equals("原始") || savedQ.equals("50%") || savedQ.equals("33%"))) {
+            qualityBox.setSelectedItem(savedQ);
+        }
+        String savedBr = PREF.get("bitrate", "");
+        if (savedBr != null && (savedBr.equals("默认") || savedBr.equals("10M")
+                || savedBr.equals("20M") || savedBr.equals("40M"))) {
+            bitrateBox.setSelectedItem(savedBr);
+        }
         bitrateBox.addActionListener(e -> onQualityChanged());
         left.add(bitrateBox);
 
@@ -467,12 +494,14 @@ public class SunFrame extends JFrame {
         JButton stream = iconButton("📡", "直连推流（HarmonyOS-Sender 的 TCP 流）");
         stream.addActionListener(e -> promptStreamConnect());
         right.add(stream);
+        debugOnly.add(stream);
 
 
         JButton pushLog = barButton("📤", "上传日志", this::uploadLogs);
-        pushLog.setToolTipText("把日志打包上传到本地调试服务器（127.0.0.1:8001）");
+        pushLog.setToolTipText("打包上传日志（需配置 -Dsun.logupload=http://主机:端口/upload）");
         pushLog.setPreferredSize(new java.awt.Dimension(96, 34));
         right.add(pushLog);
+        debugOnly.add(pushLog);
 
         JButton abBtn = barButton("🔀", "A/B切换", () -> {
             autoPathSwitch = !autoPathSwitch;
@@ -484,6 +513,7 @@ public class SunFrame extends JFrame {
         abBtn.setToolTipText("竖屏走 A 路(H.264 原生)，横屏自动切 B 路(H.265 推流，转屏快)");
         abBtn.setPreferredSize(new java.awt.Dimension(96, 34));
         right.add(abBtn);
+        debugOnly.add(abBtn);
 
         JButton hwBtn = barButton("⚡", "硬解", () -> {
             boolean cur = Boolean.TRUE.equals(FfmpegDecoder.hwForceOn);
@@ -496,6 +526,7 @@ public class SunFrame extends JFrame {
         hwBtn.setToolTipText("切换 GPU 硬解（D3D11VA）。默认关；开/关后需重连一次生效");
         hwBtn.setPreferredSize(new java.awt.Dimension(86, 34));
         right.add(hwBtn);
+        debugOnly.add(hwBtn);
 
         // 转横屏/转竖屏按钮已隐藏（功能保留在代码里，需要时取消注释即可）
 
@@ -503,6 +534,7 @@ public class SunFrame extends JFrame {
         alignBtn.setToolTipText("把本窗口对齐到系统『多屏协同』的镜像窗口位置（外框覆盖绘制）");
         alignBtn.setPreferredSize(new java.awt.Dimension(40, 34));
         right.add(alignBtn);
+        debugOnly.add(alignBtn);
 
         JButton exitBtn = barButton("✕", "退出程序", this::appExit);
         exitBtn.setToolTipText("退出：停止采集、释放设备、保存设置后关闭程序");
@@ -513,11 +545,13 @@ public class SunFrame extends JFrame {
         treeBtn.setToolTipText("dump 当前页面控件结构（SDK getLayout），可搜索/复制");
         treeBtn.setPreferredSize(new java.awt.Dimension(96, 34));
         right.add(treeBtn);
+        debugOnly.add(treeBtn);
 
         JButton calBtn = barButton("🎯", "校准", this::calibrateTouch);
         calBtn.setToolTipText("触摸坐标校准：横向/纵向比例与偏移，可边点边调");
         calBtn.setPreferredSize(new java.awt.Dimension(86, 34));
         right.add(calBtn);
+        debugOnly.add(calBtn);
 
 
         JButton help = iconButton("?", "使用说明");
@@ -535,7 +569,8 @@ public class SunFrame extends JFrame {
         JButton refresh = iconButton("⟳", "刷新设备");
         refresh.addActionListener(e -> refreshDevices());
         right.add(refresh);
-        JButton settings = iconButton("⚙", "设置");
+        JButton settings = iconButton("⚙", "设置（调试模式 / 日志上传地址）");
+        settings.addActionListener(e -> showSettingsDialog());
         right.add(settings);
         JButton shot = iconButton("⛶", "全屏");
         shot.addActionListener(e -> toggleFullScreen());
@@ -590,6 +625,7 @@ public class SunFrame extends JFrame {
         bar.add(left, BorderLayout.WEST);
         bar.add(center, BorderLayout.CENTER);
         bar.add(right, BorderLayout.EAST);
+        applyDebugMode();
         return bar;
     }
 
@@ -777,6 +813,11 @@ public class SunFrame extends JFrame {
                 pressX = ddx; pressY = ddy; moveX = ddx; moveY = ddy; movedFar = false;
                 lastSentX = ddx; lastSentY = ddy;
                 smoothCurX = ddx; smoothCurY = ddy; stopSmoothSender();
+                // ★ 实验通道：设备端输入代理流式触摸（默认关；已连接才走）
+                if (touchMode && agentTouchReady() && AgentInput.touchDown(ddx, ddy)) {
+                    agentTouchActive = true;
+                    return;
+                }
                 if (useShellTouch && !controlReady) {
                     shellLastX = ddx; shellLastY = ddy;
                     lastShellSwipeAt = 0;
@@ -800,6 +841,14 @@ public class SunFrame extends JFrame {
                 // PC点击模式：没按键就不发 move —— 设备端就不会有"跟着鼠标跑"的指针
                 if (pcClick && button == null) return;
                 int[] mc = toDeviceCoord(dx, dy);
+                if (agentTouchActive) {
+                    if (AgentInput.touchMove(mc[0], mc[1])) {
+                        moveX = mc[0]; moveY = mc[1];
+                        if (Math.abs(mc[0] - pressX) > 24 || Math.abs(mc[1] - pressY) > 24) movedFar = true;
+                        return;
+                    }
+                    agentTouchActive = false;   // 代理掉了：退回原逻辑
+                }
                 int gx = mc[0], gy = mc[1];
                 boolean land = isLandscapeNow();
                 // ★ 原生触摸：不加速度（1:1 跟手）；只有 shell 注入才用增益补偿
@@ -836,7 +885,6 @@ public class SunFrame extends JFrame {
             }
             @Override public void onUp(int dx, int dy, String button) {
                 HosRemoteDevice dev = device;
-                if (dev == null) return;
                 int[] uc = toDeviceCoord(dx, dy);
                 int ux0 = uc[0], uy0 = uc[1];
                 boolean land2 = isLandscapeNow();
@@ -850,6 +898,13 @@ public class SunFrame extends JFrame {
                 dx = ux0; dy = uy0;
                 final int ux = dx, uy = dy;
                 stopSmoothSender();
+                // ★ 代理抬起要在 device==null 判断之前处理：SDK device 掉了但代理连接可能还在，
+                //   否则手指会一直按在设备上（卡住）。
+                if (agentTouchActive) {
+                    agentTouchActive = false;
+                    if (AgentInput.touchUp(ux, uy)) return;
+                }
+                if (dev == null) return;
                 if (touchMode && HosRemoteDevice.MOUSE_RIGHT.equals(button)) {
                     // ★ 触控模式：右键 = 系统返回（用 uitest 键，不注入鼠标右键，
                     //   否则设备上会冒出黑色鼠标指针 ✗）
@@ -864,12 +919,15 @@ public class SunFrame extends JFrame {
                     final boolean far = movedFar || Math.abs(x2 - x1) > 24 || Math.abs(y2 - y1) > 24;
                     final boolean alreadyDragging = lastShellSwipeAt > 0;
                     final String cmd = alreadyDragging
-                            ? ("uitest uiInput swipe " + shellLastX + " " + shellLastY + " " + x2 + " " + y2 + " 60")
+                            ? ("uinput -T -m " + shellLastX + " " + shellLastY + " " + x2 + " " + y2 + " 0 60")
                             : (far
-                                ? ("uitest uiInput swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " 800")
-                                : ("uitest uiInput click " + x2 + " " + y2));
+                                ? ("uinput -T -m " + x1 + " " + y1 + " " + x2 + " " + y2 + " 0 800")
+                                : ("uinput -T -c " + x2 + " " + y2));
                     touchExec.submit(() -> {
                         try {
+                            // ★ 实验通道：设备端输入代理优先（默认关）。必须放在后台线程：
+                            //   swipe 会按时长逐步 sleep，放在 EDT 上会卡住界面。
+                            if (!alreadyDragging && agentTap(x1, y1, x2, y2, far, 800)) return;
                             String r = shellViaHdc(cmd);
                             if (r.isEmpty() || r.contains("Fail") || r.contains("not match")) {
                                 // 退一层：走 SDK 的 shell
@@ -962,7 +1020,7 @@ public class SunFrame extends JFrame {
         left.setOpaque(false);
 
         enterBtn = primaryButton("进入投屏");
-        enterBtn.setToolTipText("开始投屏 / 停止投屏（同一时间只建议连一台设备）");
+        enterBtn.setToolTipText("开始投屏 / 暂停投屏（连接保留；彻底断开用「断开连接」）");
         enterBtn.addActionListener(e -> {
             if (capturing) {
                 stopCapture();                 // 暂停
@@ -986,9 +1044,10 @@ public class SunFrame extends JFrame {
         left.add(barButton("⟳", "重启", () -> shell("reboot")));
         left.add(barButton("🔊+", "音量+", () -> keyPress(16)));
         left.add(barButton("🔊-", "音量-", () -> keyPress(17)));
-        left.add(barButton("🔌", "强制断开 hdc（停止服务、释放 8710 端口）", this::forceHdcDisconnect));
         left.add(barButton("←", "返回", () -> shell("uinput -K -d 2 -u 2")));
-        left.add(barButton("⏏", "释放当前设备（切换设备前用）", () -> releaseAll("手动释放")));
+        JButton disc = barButton("⏏", "断开连接", () -> disconnectAll("手动断开"));
+        disc.setToolTipText("断开当前投屏连接并释放设备（不用退出程序）");
+        left.add(disc);
         left.add(barButton("⌨", "键盘输入", this::showKeyboardBar));
 
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
@@ -1020,15 +1079,7 @@ public class SunFrame extends JFrame {
 
         bar.add(left, BorderLayout.WEST);
         bar.add(right, BorderLayout.EAST);
-        // 底栏空白处可拖动窗口（缩放后顶栏被遮住时还能移动窗口）
-        // ★ JLabel / FpsSparkline 也会吃掉鼠标事件，必须逐个装，否则"看着是空白、其实点不动"
-        installBarDrag(bar);
-        installBarDrag(left);
-        installBarDrag(right);
-        installBarDrag(frameInfo);
-        installBarDrag(hwLabel);
-        installBarDrag(spark);
-        installBarDrag(ageLabel);
+        // 主窗口用系统标题栏/顶栏拖动即可，底栏不再绑定拖动（避免误触移动窗口）
         return bar;
     }
 
@@ -1235,22 +1286,23 @@ public class SunFrame extends JFrame {
         }
     }
 
-    /** 画质/码率切换：SDK 的 setScale/setBitRate 只在建 device 时生效 → 必须重建视频 device。
-     *  ★ 0.136.22：只重启"视频采集"，**不再 releaseAll、不再重建控制通道**。
-     *  旧实现会 releaseAll（清 controlReady/useShellTouch）+ 之后 startControlChannel()，
-     *  而 startControlChannel 会把 `device` 换成 5fps/1.0 scale 的控制设备 →
-     *  视频在新设备上起不来，实测切「原始」直接掉线 15 秒（can not found device）。 */
+    /**
+     * 画质/码率切换：SDK 的 setScale/setBitRate 只在新建 device 时生效 → 重建视频 device（保留反控通道）。
+     * ★ 之前的“切完不出画面”根因是 setBitRate 传了 bps（10_000_000），而 SDK 单位是 Mbps（内部 <<20），
+     *   溢出成异常值把视频流搞挂了；单位改对后，同进程内停旧采集再建新会话是正常的（实测 20M→10M 均有数据）。
+     */
     private void onQualityChanged() {
         if (device == null || connecting) return;
         String q = String.valueOf(qualityBox.getSelectedItem());
-        Log.info(TAG, "quality changed to " + q + " -> 只重启采集（保留反控通道）");
-        screenView.setHint("画质切换为 " + q + "，正在重启画面…");
+        String br = bitrateBox == null ? "" : String.valueOf(bitrateBox.getSelectedItem());
+        Log.info(TAG, "quality changed to " + q + " / " + br + " -> 只重启采集（保留反控通道）");
+        screenView.setHint("画质/码率切换为 " + q + " / " + br + "，正在重启画面…");
         bgExec.submit(() -> {
             // 1) 只停视频采集（device / 原生触摸都不动）
             try { if (device != null) device.stopCaptureScreen(); } catch (Throwable ignored) { }
             teardownCapture();
             try { Thread.sleep(250); } catch (InterruptedException ignored) { return; }
-            // 2) 重建 device 让新画质生效；不再碰控制通道
+            // 2) 重建 device 让新参数生效；不再碰控制通道
             startCapture();
         });
     }
@@ -1260,7 +1312,12 @@ public class SunFrame extends JFrame {
      *  脚本里已 SetProcessDPIAware，坐标和 Java(DPI-aware) 一致。 */
     private java.awt.Rectangle queryMirrorWindow() {
         try {
-            java.io.File script = new java.io.File("找多屏协同窗口.ps1");
+            java.io.File[] cands = new java.io.File[]{
+                    new java.io.File(System.getProperty("user.dir"), "找多屏协同窗口.ps1"),
+                    new java.io.File("找多屏协同窗口.ps1")};
+            java.io.File script = null;
+            for (java.io.File c : cands) { if (c.isFile()) { script = c; break; } }
+            if (script == null) { Log.info(TAG, "mirror script not found (pure mode uses default size)"); return null; }
             if (!script.isFile()) {
                 Log.info(TAG, "mirror script missing: " + script);
                 return null;
@@ -1321,26 +1378,25 @@ public class SunFrame extends JFrame {
     }
 
     /** 一键释放：彻底断开当前设备（切设备前必须先调，否则旧的占着 hdc/SDK 会连不上新的） */
-    /** 强制断开 hdc：停掉本机 hdc 服务（所有连接一起断，8710 端口释放） */
-    private void forceHdcDisconnect() {
-        Log.info(TAG, "force hdc disconnect requested");
-        try { releaseAll("手动断开 hdc"); } catch (Throwable ignored) { }
-        bgExec.submit(() -> {
-            try {
-                new utils.ProcessExecutor().callProcess("hdc kill", 5);
-                Log.info(TAG, "hdc kill done (manual)");
-                SwingUtilities.invokeLater(() -> screenView.setHint("hdc 已断开（服务已停止、端口已释放）"));
-            } catch (Throwable t) {
-                Log.info(TAG, "hdc kill failed: " + t);
-                SwingUtilities.invokeLater(() -> screenView.setHint("断开失败: " + t));
-            }
+    /** 真正断开投屏连接：关掉纯享窗、回到主窗口、释放 SDK device（不用退出程序）。 */
+    private void disconnectAll(String why) {
+        Log.info(TAG, "disconnect: " + why);
+        PhoneWindow w = phoneWin;
+        if (w != null) {
+            try { w.closeWindow(); } catch (Throwable ignored) { }
+        }
+        SwingUtilities.invokeLater(() -> {
+            setVisible(true);
+            toFront();
+            requestFocus();
+            if (enterBtn != null) enterBtn.setText("进入投屏");
         });
+        releaseAll(why);
     }
 
     private void releaseAll(String why) {
         Log.info(TAG, "releaseAll: " + why);
-        autoReconnecting = false;      // 用户主动释放/切换：停掉自动重连
-        capturing = false;
+        autoReconnecting = false;      // 用户主动释放/切换：停掉自动重连        capturing = false;
         connecting = false;
         controlReady = false;
         useShellTouch = true;
@@ -1803,8 +1859,8 @@ public class SunFrame extends JFrame {
         String last = SettingUtil.getLastConnectAddress();
         // ★ 常用地址下拉：预置两个常用 IP，历史自动累积（最多 8 条）
         java.util.List<String> hist = new java.util.ArrayList<>();
-        hist.add("192.168.1.100:37911   HarmonyOS 设备（示例）");
-        hist.add("192.168.1.101:40601   HarmonyOS 平板（示例）");
+        hist.add("192.168.1.100:38387   示例：手机");
+        hist.add("192.168.1.101:38387   示例：平板");
         String saved = PREF.get("ipHistory", "");
         for (String h : saved.split(";")) {
             if (!h.trim().isEmpty() && !hist.contains(h.trim())) hist.add(h.trim());
@@ -1840,7 +1896,7 @@ public class SunFrame extends JFrame {
         for (String u : uniq) { if (cnt++ >= 8) break; if (sb.length() > 0) sb.append(';'); sb.append(u); }
         PREF.put("ipHistory", sb.toString());
 
-        final String arg = input;
+        final String arg = normAddr(input);
         SettingUtil.setLastConnectAddress(arg);
         PREF.put("lastConnectAddress", arg);   // 落盘：下次启动自动 tconn 这个地址，不用再手输
         screenView.setHint("正在连接 " + arg + " …");
@@ -1848,13 +1904,14 @@ public class SunFrame extends JFrame {
         new Thread(() -> {
             StringBuilder log = new StringBuilder();
             boolean anyOk = false;
-            for (String addr : arg.split("[\\s,]+")) {
+            for (String a0 : arg.split("[\\s,]+")) {
+                final String addr = normAddr(a0);
                 if (addr.isEmpty()) continue;
                 try {
                     ProcessExecutor ex = new ProcessExecutor();
                     String out = ex.callProcess("hdc tconn " + addr, 10);
                     log.append(addr).append(" -> ").append(out == null ? "" : out.trim()).append("\n");
-                    if (out != null && (out.contains("OK") || out.contains("Connect"))) anyOk = true;
+                    if (tconnOk(out)) anyOk = true;
                 } catch (Exception e) {
                     log.append(addr).append(" -> 异常 ").append(e.getMessage()).append("\n");
                 }
@@ -1866,6 +1923,11 @@ public class SunFrame extends JFrame {
                 screenView.setHint(ok ? "连接成功，正在刷新设备…" : "连接失败：" + detail.trim());
                 refreshDevices();
             });
+            if (ok && capturing) {
+                Log.info(TAG, "connect ok -> stop current capture before switching");
+                SwingUtilities.invokeLater(() -> { try { stopCapture(); } catch (Throwable ignored) { } });
+                try { Thread.sleep(400); } catch (InterruptedException ignored) { }
+            }
             if (ok) {
                 // 若刷新后已有设备，2.5 秒后自动进入画面（无需再点「进入投屏」）
                 bgExec.submit(() -> {
@@ -2047,6 +2109,8 @@ public class SunFrame extends JFrame {
             String model = HdcUtil.queryDeviceModel(sn);
             utils.ProductCatalog.Info info = utils.ProductCatalog.byModel(model);
             if (info == null) info = utils.ProductCatalog.byProductName(prodName);
+            // 型号/名称都没收录时，用实际画面分辨率反查（折叠屏按内/外屏任一命中）
+            if (info == null) info = utils.ProductCatalog.byResolution(devScreenW, devScreenH);
             // 产品库没收录 → 用 devicetype/型号/产品名/屏幕比例 综合判断（一定能区分手机/平板）
             String kindStr = (info != null) ? info.kind
                     : utils.ProductCatalog.classify(type, model, prodName, devScreenW, devScreenH);
@@ -2494,6 +2558,33 @@ public class SunFrame extends JFrame {
         }
     }
 
+    /** 规范化设备地址：全角冒号/空白都转成标准 IP:PORT */
+    static String normAddr(String s) {
+        if (s == null) return "";
+        String r = s.replace('\uff1a', ':').replace('\u3000', ' ');
+        r = r.replaceAll("[\\s\u00a0]+", "").trim();
+        return r;
+    }
+
+    /** 取地址里的端口（没有就回退 38387） */
+    static String portOf(String addr) {
+        if (addr == null) return "38387";
+        int i = addr.lastIndexOf(':');
+        if (i > 0 && i < addr.length() - 1) {
+            String p = addr.substring(i + 1).replaceAll("\\D", "");
+            if (!p.isEmpty()) return p;
+        }
+        return "38387";
+    }
+
+    /** hdc tconn 的输出判定：只有真成功才算 ok（[Fail]Connect failed 里也含 "Connect"） */
+    static boolean tconnOk(String out) {
+        if (out == null) return false;
+        String low = out.toLowerCase();
+        if (low.contains("fail") || low.contains("error")) return false;
+        return low.contains("ok") || low.contains("connected");
+    }
+
     private boolean autoReconnectLast(String hb) {
         String raw = PREF.get("lastConnectAddress", "");
         String addr = (raw == null || raw.trim().isEmpty())
@@ -2502,18 +2593,22 @@ public class SunFrame extends JFrame {
             Log.info(TAG, "startup auto-tconn: 没有历史地址，跳过");
             return false;
         }
-        final String target = addr.trim().split("[\\s,]+")[0];
+        final String target = normAddr(addr.trim().split("[\\s,]+")[0]);
         return tconnOnce(hb, target, "startup auto-tconn");
     }
 
     /** 执行一次 hdc tconn（启动自动重连 / -Dsun.connect 调试都走这里） */
     private boolean tconnOnce(String hb, String target, String why) {
+        target = normAddr(target);
         try {
             utils.ProcessExecutor ex = new utils.ProcessExecutor();
             String out = ex.callProcess(new String[]{hb, "tconn", target}, 6);
-            boolean ok = out != null && (out.contains("OK") || out.contains("Connect"));
+            boolean ok = tconnOk(out);
             Log.info(TAG, why + " " + target + " -> " + oneLine(out) + " ok=" + ok);
-            if (ok) Thread.sleep(800);      // 给 hdc 一点时间把设备挂到 targets 里
+            if (ok) {
+                HdcUtil.rememberAddress(target);   // 成功过的地址进缓存，下次发现优先探
+                Thread.sleep(800);      // 给 hdc 一点时间把设备挂到 targets 里
+            }
             return ok;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
@@ -2656,11 +2751,6 @@ public class SunFrame extends JFrame {
         // ★ 只有"目标设备变了"才释放旧连接。
         //   原来写成"device != null 就释放"→ auto-start / watchdog 重启时
         //   会把自己刚建好的连接反复释放 → 死循环、永远不出画面 ✗
-        if (noDeviceAttached()) {
-            connecting = false;
-            capturing = false;
-            return;      // 设备不在 hdc 列表里 → 不启动采集，也不重试
-        }
         Device target = (Device) deviceBox.getSelectedItem();
         String targetSn = target == null ? null : target.getSn();
         if (device != null && activeSn != null && targetSn != null && !activeSn.equals(targetSn)) {
@@ -2687,13 +2777,57 @@ public class SunFrame extends JFrame {
         sdkAcc.reset();
         hevcTried = false;
         reconnectTried = false;
-        retryNoDevice = 0;
         lastFrameAt = 0;
         fpsFrames = 0;
         fpsStamp = System.currentTimeMillis();
 
         capThread = new Thread(() -> {
             try {
+                // ★ 局域网扫描发现的设备只说明 TCP 端口开着，hdc 可能并未 tconn（list targets 为空）。
+                //   进入采集前先补一次 hdc tconn，否则下面 noDeviceAttached() 会直接判"没设备"并放弃。
+                //   仅对 ip:port 形式的无线设备做，USB 设备跳过。
+                String snTry = d.getSn();
+                if (snTry != null && snTry.indexOf(':') > 0) {
+                    String hbTry = findHdc();
+                    if (hbTry != null) {
+                        try {
+                            String tgNow = new utils.ProcessExecutor().callProcess(
+                                    new String[]{hbTry, "list", "targets"}, 6);
+                            boolean presentNow = tgNow != null && tgNow.contains(snTry);
+                            if (!presentNow) {
+                                Log.info(TAG, "capture: " + snTry + " not in hdc targets -> tconn first");
+                                tconnOnce(hbTry, snTry, "capture pre-tconn");
+                            }
+                        } catch (Throwable ignored) { }
+                    }
+                }
+                // ★ hdc 列表瞬时空（服务重启/网络抖动）不等同于设备永久断开：
+                //   检查放到后台线程（避免 EDT 阻塞在 hdc 进程上），并且有限重试，
+                //   避免一次抖动后停在"请重新连接"状态。
+                if (noDeviceAttached()) {
+                    connecting = false;
+                    capturing = false;
+                    if (retryNoDevice < 5) {
+                        retryNoDevice++;
+                        final int attempt = retryNoDevice;
+                        Log.info(TAG, "no device attached -> retry startCapture #" + attempt);
+                        bgExec.submit(() -> {
+                            try { Thread.sleep(1000L * attempt); } catch (InterruptedException ignored) { return; }
+                            if (stopped) return;   // 重试期间用户点了停止/断开：别再拉起
+                            SwingUtilities.invokeLater(SunFrame.this::startCapture);
+                        });
+                    } else {
+                        Log.info(TAG, "no device attached -> give up startCapture after retries");
+                    }
+                    return;
+                }
+                retryNoDevice = 0;
+                // ★ 输入代理自动部署（仅 -Dsun.agent=true 时生效；二进制缺失自动跳过，不影响正常流程）
+                if (AgentInput.isEnabled()) {
+                    try {
+                        AgentDeploy.ensure(d.getSn(), findHdc());
+                    } catch (Throwable ignored) { }
+                }
                 if (device != null) {
                     
                     try { device.stopImageScreenCapture(); } catch (Exception ex) { Log.info(TAG, "ignored: " + ex); }
@@ -2733,25 +2867,30 @@ public class SunFrame extends JFrame {
                     config.setScale(3);
                     Log.info(TAG, "[official] quality=33% -> setScale(3) 期望 438x944");
                 } else {
-                    Log.info(TAG, "[official] quality=原始 -> SDK 默认参数（不设帧率/缩放）");
+                    Log.info(TAG, "[official] quality=原始 -> 不设缩放（帧率/码率仍按下方设置）");
                 }
-                // 码率：弱网手动降（官方 setBitRate，单位 bps）
+                // 码率：SDK 的 setBitRate 单位是 Mbps（getParams 里内部 <<10<<10 转 bps；
+                // 默认值 30 = 30Mbps）。之前按 bps 传 10_000_000 会左移溢出成异常值 → 视频流起不来。
                 String brProp = System.getProperty("sun.bitrate", "").trim();
                 if (!brProp.isEmpty()) {
                     try {
-                        config.setBitRate(Integer.parseInt(brProp));
-                        Log.info(TAG, "[debug] bitRate=" + brProp + " (sun.bitrate override)");
+                        long v = Long.parseLong(brProp);
+                        // 兼容旧写法：传大于 1000 的当作 bps 换算成 Mbps；否则直接当 Mbps
+                        int mbps = v > 1000 ? (int) Math.max(1, Math.round(v / 1_000_000.0)) : (int) v;
+                        config.setBitRate(mbps);
+                        Log.info(TAG, "[debug] bitRate=" + mbps + "Mbps (sun.bitrate override)");
                     } catch (Throwable t) {
                         Log.info(TAG, "[debug] bad -Dsun.bitrate=" + brProp);
                     }
                 } else {
                     String br = bitrateBox == null ? "默认" : String.valueOf(bitrateBox.getSelectedItem());
-                    if ("10M".equals(br)) { config.setBitRate(10_000_000); Log.info(TAG, "[official] bitRate=10Mbps"); }
-                    else if ("20M".equals(br)) { config.setBitRate(20_000_000); Log.info(TAG, "[official] bitRate=20Mbps"); }
-                    else if ("40M".equals(br)) { config.setBitRate(40_000_000); Log.info(TAG, "[official] bitRate=40Mbps"); }
+                    if ("10M".equals(br)) { config.setBitRate(10); Log.info(TAG, "[official] bitRate=10Mbps"); }
+                    else if ("20M".equals(br)) { config.setBitRate(20); Log.info(TAG, "[official] bitRate=20Mbps"); }
+                    else if ("40M".equals(br)) { config.setBitRate(40); Log.info(TAG, "[official] bitRate=40Mbps"); }
                     else { Log.info(TAG, "[official] bitRate=默认（SDK 30Mbps）"); }
                 }
-                // 帧率：默认限 60（手机屏是 90/120Hz，SDK 会照原样推 → 解码线程追不上，队列堆到几秒延迟）
+                // 帧率：默认限 45（稳定优先）。手机屏 90/120Hz，SDK 会照原样推 → 解码追不上、队列堆积；
+                // 60 档实测波动大（12~46fps 抖动 + drops），降到 45 上限换取更平稳的画面与更低的无线负载。
                 String fpsProp = System.getProperty("sun.fps", "").trim();
                 if (!fpsProp.isEmpty()) {
                     try {
@@ -2762,10 +2901,11 @@ public class SunFrame extends JFrame {
                     }
                 } else {
                     try {
-                        config.setFrameRate(60);
-                        Log.info(TAG, "[official] frameRate=60（默认限帧，避免队列堆积成秒级延迟）");
+                        config.setFrameRate(45);
+                        Log.info(TAG, "[official] frameRate=45" + profileSuffix()
+                                + "（默认限帧：稳定优先，避免队列堆积与抖动）");
                     } catch (Throwable t) {
-                        Log.info(TAG, "[official] setFrameRate(60) failed: " + t);
+                        Log.info(TAG, "[official] setFrameRate(45) failed: " + t);
                     }
                 }
                 String ifrProp = System.getProperty("sun.iframe", "").trim();
@@ -2775,6 +2915,13 @@ public class SunFrame extends JFrame {
                         Log.info(TAG, "[debug] iFrameInterval=" + ifrProp + "ms (sun.iframe override)");
                     } catch (Throwable t) {
                         Log.info(TAG, "[debug] bad -Dsun.iframe=" + ifrProp);
+                    }
+                } else {
+                    try {
+                        config.setIFrameInterval(2000);   // 2s 一个关键帧：无线丢包后恢复更快
+                        Log.info(TAG, "[official] iFrameInterval=2000ms（2 秒一个关键帧，丢包后恢复更快）");
+                    } catch (Throwable t) {
+                        Log.info(TAG, "[official] setIFrameInterval(2000) failed: " + t);
                     }
                 }
                 // ★ 连接配对码：设备上设了 sun.pin 就要求填码（谁连谁填）
@@ -2806,7 +2953,7 @@ public class SunFrame extends JFrame {
                               if (dv.getIp() != null) ccfg.setIp(dv.getIp());
                               ccfg.setImageScaleSize(1.0f);   // 关键：坐标空间 = 真实屏幕像素
                               ccfg.setFrameRate(5);
-                              ccfg.setBitRate(2 * 1024 * 1024);
+                              ccfg.setBitRate(2);   // Mbps（SDK 单位，内部 <<20 转 bps）
                               ccfg.setIFrameInterval(2000);
                               ctl = new HosRemoteDevice(ccfg);
                               device = ctl;
@@ -3139,7 +3286,7 @@ public class SunFrame extends JFrame {
             Log.info(TAG, "auto reconnect: 没有地址，跳过（" + why + "）");
             return;
         }
-        final String target = addr.trim().split("[\\s,]+")[0];
+        final String target = normAddr(addr.trim().split("[\\s,]+")[0]);
         final String hb = findHdc();
         if (hb == null) {
             Log.info(TAG, "auto reconnect: 没有 hdc.exe，跳过");
@@ -3502,7 +3649,7 @@ public class SunFrame extends JFrame {
             }
             content = sanitize(content);
             final String text = content.length() > 2000 ? content.substring(0, 2000) : content;
-            touchExec.submit(() -> {
+            bgExec.submit(() -> {
                 try {
                     dev.executeShellCommand("uitest uiInput text '" + text + "'", 10);
                     Log.info(TAG, "pasted " + text.length() + " chars to device");
@@ -3571,6 +3718,10 @@ public class SunFrame extends JFrame {
                 ensureTouchWatchdog();
             } else if ("onTouchUp".equals(name)) {
                 touchDownFlag = false;
+            } else if ("onTouchMove".equals(name) && touchDownFlag) {
+                // ★ 长按/慢拖过程中持续有 move 事件，说明手指没抬；不刷新的话看门狗会在 2.5s 后
+                //   误补发 onTouchUp，把正在拖动的操作中断（表现为"拖到一半突然断"）。
+                touchDownAtMs = System.currentTimeMillis();
             }
             return true;
         } catch (Throwable t) {
@@ -3631,8 +3782,8 @@ public class SunFrame extends JFrame {
     private javax.swing.Timer typeFlush;
 
     private void initTypeFlush() {
-        typeFlush = new javax.swing.Timer(60, e -> {
-            if (typeBuf.length() > 0 && System.currentTimeMillis() - lastTypeAt >= 70) flushTypeBuf();
+        typeFlush = new javax.swing.Timer(25, e -> {
+            if (typeBuf.length() > 0 && System.currentTimeMillis() - lastTypeAt >= 35) flushTypeBuf();
         });
         typeFlush.start();
     }
@@ -3645,7 +3796,8 @@ public class SunFrame extends JFrame {
         if (dev == null) return;
         final String text = sanitize(raw);
         if (text.isEmpty()) return;
-        touchExec.submit(() -> {
+        // ★ 文字注入最长 6 秒，不能和触摸共用一个单线程队列（会堵住 down/up 造成秒级迟滞）
+        bgExec.submit(() -> {
             try { dev.executeShellCommand("uitest uiInput text '" + text + "'", 6); }
             catch (Exception ex) { Log.info(TAG, "type ignored: " + ex); }
         });
@@ -3657,7 +3809,7 @@ public class SunFrame extends JFrame {
         if (c < 32) return;                     // 控制字符交给功能键
         typeBuf.append(c);                      // 中文/英文都进缓冲，合并外发
         lastTypeAt = System.currentTimeMillis();
-        if (typeBuf.length() >= 80) flushTypeBuf();
+        if (typeBuf.length() >= 24) flushTypeBuf();
     }
 
     /** 功能键（keyPressed 才有正确的 keyCode） */
@@ -3669,6 +3821,9 @@ public class SunFrame extends JFrame {
             pasteClipboardToDevice();
             return;
         }
+        // 可打印字符只交给 keyTyped 的 uiInput text，避免 uinput -K 再打一遍（D → DD）
+        char ch = e.getKeyChar();
+        if (ch != java.awt.event.KeyEvent.CHAR_UNDEFINED && ch >= 32 && ch != 127) return;
         if (!KeyCodeUtil.isSupport(e)) return;
         int code = KeyCodeUtil.getKeyCode(e);
         if (code <= 0) return;
@@ -3766,7 +3921,7 @@ public class SunFrame extends JFrame {
         if (frameCount == 2 && !uitestProbeDone) {
             uitestProbeDone = true;
             final int pw = Math.max(1, lastFrameW / 2), ph = Math.max(1, lastFrameH / 2);
-            touchExec.submit(() -> probeWheelAgent(pw, ph));
+            bgExec.submit(() -> probeWheelAgent(pw, ph));
         }
         // 触摸注入 → 下一帧到达：这就是用户能感知到的端到端延迟（含手机处理/编码/网络/解码）
         long tn = lastTouchNs;
@@ -4044,6 +4199,12 @@ public class SunFrame extends JFrame {
             PREF.putInt("x", getX());
             PREF.putInt("y", getY());
             if (modeBox != null) PREF.putInt("mode", modeBox.getSelectedIndex());
+            if (qualityBox != null && qualityBox.getSelectedItem() != null) {
+                PREF.put("quality", String.valueOf(qualityBox.getSelectedItem()));
+            }
+            if (bitrateBox != null && bitrateBox.getSelectedItem() != null) {
+                PREF.put("bitrate", String.valueOf(bitrateBox.getSelectedItem()));
+            }
             PREF.putBoolean("touch", touchMode);
             PREF.putBoolean("pcClick", pcClick);
             PREF.flush();
@@ -4126,10 +4287,14 @@ public class SunFrame extends JFrame {
                             return;
                         }
                     }
-                    // 原生失败 → 退回 shell
+                    // 原生失败 → 退回 shell（★ 实验通道：代理优先，失败才 shell）
+                    if (agentTap(ax, ay, bx, by, drag, 800)) {
+                        Log.info(TAG, "float agent " + (drag ? "drag" : "tap") + " " + bx + "," + by);
+                        return;
+                    }
                     String cmd = drag
-                            ? ("uitest uiInput swipe " + ax + " " + ay + " " + bx + " " + by + " 800")
-                            : ("uitest uiInput click " + bx + " " + by);
+                            ? ("uinput -T -m " + ax + " " + ay + " " + bx + " " + by + " 0 800")
+                            : ("uinput -T -c " + bx + " " + by);
                     Log.info(TAG, "float fallback: " + cmd + " -> " + shellViaHdc(cmd));
                 } catch (Throwable t) {
                     Log.info(TAG, "float touch failed: " + t);
@@ -4139,9 +4304,14 @@ public class SunFrame extends JFrame {
         }
         touchExec.submit(() -> {
             try {
+                // ★ 实验通道：设备端输入代理优先（默认关）
+                if (agentTap(ax, ay, bx, by, drag, 800)) {
+                    Log.info(TAG, "float agent(shell mode) " + (drag ? "drag" : "tap") + " " + bx + "," + by);
+                    return;
+                }
                 String cmd = drag
-                        ? ("uitest uiInput swipe " + ax + " " + ay + " " + bx + " " + by + " 800")
-                        : ("uitest uiInput click " + bx + " " + by);
+                        ? ("uinput -T -m " + ax + " " + ay + " " + bx + " " + by + " 0 800")
+                        : ("uinput -T -c " + bx + " " + by);
                 String r = shellViaHdc(cmd);
                 Log.info(TAG, "float touch: " + cmd + " -> " + r);
             } catch (Throwable t) {
@@ -4215,14 +4385,21 @@ public class SunFrame extends JFrame {
                     tapDeviceNavBar = resolveNavBarFromLayout(dev) && navBarCache != null
                             && (navBarCache[0] != null || navBarCache[1] != null || navBarCache[2] != null);
                 }
+                // ★ 手机（手势导航）：uitest keyEvent 实测走 shell 往返要 450~700ms，
+                //   而 SDK 原生触摸 0 秒下发、系统手势由设备自己识别（实测返回 454ms、桌面手势可用）。
+                //   可在纯享窗 ☰ 菜单里切回"按键"模式（三键导航设备用）。
+                boolean gestureNav = !pcLike && !useShellTouch && devScreenW > 0 && devScreenH > 0
+                        && navGestureOn();
                 switch (name) {
                     case "back":
                         if (tapDeviceNavBar && tapDeviceNav(dev, "back")) return;
+                        if (gestureNav && swipeBackFromEdge(dev)) return;
                         // 和原版一致：直接发系统返回，不再从屏幕边缘滑（边缘滑会误触、还慢）
                         runKeyChain(dev, new int[]{2}, "back");
                         break;
                     case "home":
                         if (tapDeviceNavBar && tapDeviceNav(dev, "home")) return;
+                        if (gestureNav && swipeUpHome(dev)) return;
                         runKeyChain(dev, new int[]{3, 1}, "home");
                         break;
                     case "recents":
@@ -4238,6 +4415,11 @@ public class SunFrame extends JFrame {
                 Log.info(TAG, "float nav " + name + " failed: " + t);
             }
         });
+    }
+
+    /** 三大金刚是否走手势（默认开；纯享窗 ☰ 菜单可关，三键导航设备关掉走按键） */
+    private boolean navGestureOn() {
+        return !"false".equals(PREF.get("navGestures", "true"));
     }
 
     /** 取当前前台应用 bundle（aa dump -a 里第一个 state #FOREGROUND 前面的 bundle name） */
@@ -4322,10 +4504,11 @@ public class SunFrame extends JFrame {
             int cx = devScreenW / 2;
             int y0 = devScreenH - 6;
             int y1 = devScreenH / 3;
+            // SDK 每次 onTouchMove 约 60~80ms，步数越少越快（实测 3 步就能触发系统手势）
             callTouch(dev, "onTouchDown", cx, y0);
-            for (int i = 1; i <= 8; i++) {
-                callTouch(dev, "onTouchMove", cx, y0 + (y1 - y0) * i / 8);
-                Thread.sleep(8);
+            for (int i = 1; i <= 4; i++) {
+                callTouch(dev, "onTouchMove", cx, y0 + (y1 - y0) * i / 4);
+                Thread.sleep(10);
             }
             callTouch(dev, "onTouchUp", cx, y1);
             Log.info(TAG, "nav home via 底部上滑 (" + cx + "," + y0 + "->" + y1 + ")");
@@ -4340,12 +4523,12 @@ public class SunFrame extends JFrame {
         if (useShellTouch || devScreenW <= 0 || devScreenH <= 0) return false;
         try {
             int y = devScreenH / 2;
-            int x0 = 4;
+            int x0 = 3;
             int x1 = Math.max(120, devScreenW / 4);
             callTouch(dev, "onTouchDown", x0, y);
-            for (int i = 1; i <= 6; i++) {
-                callTouch(dev, "onTouchMove", x0 + (x1 - x0) * i / 6, y);
-                Thread.sleep(8);
+            for (int i = 1; i <= 3; i++) {
+                callTouch(dev, "onTouchMove", x0 + (x1 - x0) * i / 3, y);
+                Thread.sleep(10);
             }
             callTouch(dev, "onTouchUp", x1, y);
             Log.info(TAG, "nav back via 左边缘右滑 (" + x0 + "->" + x1 + ", y=" + y + ")");
@@ -4382,29 +4565,16 @@ public class SunFrame extends JFrame {
         try {
             int cx = devScreenW / 2;
             int y0 = devScreenH - 12;
-            // 参数可调：-Dsun.recents.up=200 -Dsun.recents.back=25
-            int upPx = Integer.getInteger("sun.recents.up", 200);
-            int backPx = Integer.getInteger("sun.recents.back", 25);
-            int holdMs = Integer.getInteger("sun.recents.hold", 0);
-            int midY = Math.max(120, devScreenH - upPx);
+            // ★ 多任务是"短上滑 + 长时间停住"：滑太远会被判成回桌面（之前到 h/3 就回桌面了）
+            int midY = devScreenH - 180;      // 只滑很短一段，别越过 home 阈值
             callTouch(dev, "onTouchDown", cx, y0);
             for (int i = 1; i <= 10; i++) {
                 callTouch(dev, "onTouchMove", cx, y0 + (midY - y0) * i / 10);
                 Thread.sleep(18);
             }
-            if (holdMs > 0) {
-                // ★ 停顿时必须持续补"同点 move"，否则 SDK 触摸流会超时，
-                //   系统把手势判成取消 → 应用被拉到一半又弹回原界面。
-                long endHold = System.currentTimeMillis() + holdMs;
-                while (System.currentTimeMillis() < endHold) {
-                    callTouch(dev, "onTouchMove", cx, midY);
-                    Thread.sleep(16);
-                }
-            }
-            callTouch(dev, "onTouchMove", cx, midY + backPx);   // 回拉
-            Thread.sleep(20);
-            callTouch(dev, "onTouchUp", cx, midY + backPx);
-            Log.info(TAG, "float nav recents up=" + upPx + " back=" + backPx + " hold=" + holdMs);
+            Thread.sleep(1000);                // 中途停住：系统判"最近任务"
+            callTouch(dev, "onTouchUp", cx, midY);
+            Log.info(TAG, "float nav recents via short-swipe+hold y=" + midY);
             return true;
         } catch (Throwable t) {
             return false;
@@ -4558,6 +4728,13 @@ public class SunFrame extends JFrame {
         lastSentX = x; lastSentY = y;
         smoothCurX = x; smoothCurY = y;
         stopSmoothSender();
+        // ★ 实验通道：设备端输入代理流式触摸（默认关；已连接才走，不占 touchExec）
+        if (agentTouchReady() && AgentInput.touchDown(x, y)) {
+            agentTouchActive = true;
+            lastTouchNs = System.nanoTime();
+            Log.info(TAG, "float agent press " + x + "," + y);
+            return;
+        }
         final long tPress = System.nanoTime();
         touchExec.submit(() -> {
             try {
@@ -4579,15 +4756,27 @@ public class SunFrame extends JFrame {
     private void floatDrag(int imgX, int imgY) {
         int[] c = toDeviceCoord(imgX, imgY);
         lastSentX = c[0]; lastSentY = c[1];
+        if (agentTouchActive) {
+            if (AgentInput.touchMove(c[0], c[1])) return;
+            agentTouchActive = false;
+        }
         ensureSmoothSender();          // 交给平滑线程匀速外发
     }
 
     private void floatRelease(int imgX, int imgY) {
-        HosRemoteDevice dev = device;
-        if (dev == null) return;
         int[] c = toDeviceCoord(imgX, imgY);
         final int x = c[0], y = c[1];
         stopSmoothSender();
+        // ★ 先处理代理抬起（即使 SDK device 已经为空，代理也可能连着，不抬起手指会卡住）
+        if (agentTouchActive) {
+            agentTouchActive = false;
+            if (AgentInput.touchUp(x, y)) {
+                Log.info(TAG, "float agent release " + x + "," + y);
+                return;
+            }
+        }
+        HosRemoteDevice dev = device;
+        if (dev == null) return;
         final long tRelease = System.nanoTime();
         touchExec.submit(() -> {
             try {
@@ -4924,8 +5113,42 @@ public class SunFrame extends JFrame {
         screenView.setHint("已应用校准：X×" + calScaleX + " Y×" + calScaleY);
     }
 
+    /** 按调试模式显示/隐藏开发向按钮 */
+    private void applyDebugMode() {
+        for (javax.swing.JComponent c : debugOnly) {
+            c.setVisible(debugMode);
+            java.awt.Container parent = c.getParent();
+            if (parent != null) { parent.revalidate(); parent.repaint(); }
+        }
+    }
+
+    /** 设置：调试模式开关（持久化到 prefs） */
+    private void showSettingsDialog() {
+        final javax.swing.JCheckBox dbg = new javax.swing.JCheckBox("调试模式（显示结构树 / 校准 / 硬解 / A-B 切换 / 直连推流 / 上传日志 / 对齐窗口）", debugMode);
+        dbg.setFont(new java.awt.Font("Microsoft YaHei", java.awt.Font.PLAIN, 12));
+        javax.swing.JPanel p = new javax.swing.JPanel(new java.awt.BorderLayout(0, 10));
+        p.setBorder(new javax.swing.border.EmptyBorder(14, 14, 12, 14));
+        p.add(dbg, java.awt.BorderLayout.CENTER);
+        javax.swing.JLabel tip = new javax.swing.JLabel("关闭后这些开发向功能会从工具栏隐藏，不影响投屏与控制。");
+        tip.setForeground(FG_DIM);
+        tip.setFont(new java.awt.Font("Microsoft YaHei", java.awt.Font.PLAIN, 11));
+        p.add(tip, java.awt.BorderLayout.SOUTH);
+        int r = javax.swing.JOptionPane.showConfirmDialog(this, p, "设置", javax.swing.JOptionPane.OK_CANCEL_OPTION, javax.swing.JOptionPane.PLAIN_MESSAGE);
+        if (r != javax.swing.JOptionPane.OK_OPTION) return;
+        debugMode = dbg.isSelected();
+        PREF.put("debugMode", debugMode ? "1" : "0");
+        applyDebugMode();
+        Log.info(TAG, "debug mode = " + debugMode);
+        screenView.setHint(debugMode ? "调试模式已开启" : "调试模式已关闭");
+    }
+
     /** 一键上传日志：打包 logs 目录 → POST 到服务器（带 X-Filename） */
     private void uploadLogs() {
+        final String upUrl = System.getProperty("sun.logupload", PREF.get("logupload", "")).trim();
+        if (upUrl.isEmpty()) {
+            screenView.setHint("未配置日志上传地址：启动时加 -Dsun.logupload=http://主机:端口/upload");
+            return;
+        }
         screenView.setHint("正在打包上传日志…");
         bgExec.submit(() -> {
             java.io.File logDir = new java.io.File(System.getProperty("hoscrcpy.logdir",
@@ -4971,7 +5194,7 @@ public class SunFrame extends JFrame {
                 byte[] data = java.nio.file.Files.readAllBytes(out.toPath());
                 String name = "sunlog-" + new java.text.SimpleDateFormat("HHmmss").format(new java.util.Date()) + ".zip";
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                        new java.net.URL("http://127.0.0.1:8001/upload").openConnection();
+                        new java.net.URL(upUrl).openConnection();
                 c.setConnectTimeout(6000);
                 c.setReadTimeout(15000);
                 c.setRequestMethod("POST");
@@ -4993,7 +5216,10 @@ public class SunFrame extends JFrame {
                 out.delete();
             } catch (Throwable t) {
                 Log.info(TAG, "upload logs failed: " + t);
-                SwingUtilities.invokeLater(() -> screenView.setHint("日志上传失败：" + t));
+                final String why = (t instanceof java.net.SocketTimeoutException)
+                        ? "连接超时：日志服务器不可达，请检查 -Dsun.logupload 配置"
+                        : String.valueOf(t);
+                SwingUtilities.invokeLater(() -> screenView.setHint("日志上传失败：" + why));
             }
         });
     }
@@ -5115,14 +5341,19 @@ public class SunFrame extends JFrame {
         //   onTouchDown/onTouchUp 全都发不出去 → 滑动完全失效 ✗
         smoothThread = new Thread(() -> {
             HosRemoteDevice dev = device;
+            long lastKeepAlive = 0;
             try {
                 while (smoothRunning && dev != null) {
                     int tx = lastSentX, ty = lastSentY;
                     int dx = tx - smoothCurX, dy = ty - smoothCurY;
                     if (dx == 0 && dy == 0) {
-                        // ★ 按住不动 → 每 16ms 补一个"同点"事件，保持按压不超时
-                        //   （否则设备端会把长按判成"抬起/取消"，按住拖动就失效 ✗）
-                        callTouch(dev, "onTouchMove", smoothCurX, smoothCurY);
+                        // ★ 按住不动时不必每 16ms 都打一次 SDK（会占满触摸通道、把 down/up 堵住）：
+                        //   每 100ms 补一个同点 MOVE 维持按压即可（参考做法也是 ~10Hz 节流）。
+                        long now = System.currentTimeMillis();
+                        if (now - lastKeepAlive >= 100) {
+                            lastKeepAlive = now;
+                            callTouch(dev, "onTouchMove", smoothCurX, smoothCurY);
+                        }
                         Thread.sleep(16);
                         continue;
                     }
@@ -5133,7 +5364,7 @@ public class SunFrame extends JFrame {
                     if (Math.abs(ty - stepY) < 2) stepY = ty;
                     callTouch(dev, "onTouchMove", stepX, stepY);
                     smoothCurX = stepX; smoothCurY = stepY;
-                    Thread.sleep(8);
+                    Thread.sleep(16);
                 }
             } catch (Throwable t) {
                 Log.info(TAG, "smooth sender exit: " + t);
@@ -5170,6 +5401,36 @@ public class SunFrame extends JFrame {
             }
         }
         return new int[]{x, y};
+    }
+
+    /**
+     * 实验通道：设备端输入代理（默认关，-Dsun.agent=true 开启）。
+     *
+     * <p>返回 true = 本次点击/滑动已由代理发出，调用方直接 return；
+     * false = 未启用或代理不可用，调用方继续走原有 uitest 逻辑（行为与合并前一致）。
+     */
+    private boolean agentTap(int x1, int y1, int x2, int y2, boolean swipe, long durationMs) {
+        try {
+            if (!AgentInput.isEnabled()) return false;
+            if (haveDeviceSize && devScreenW > 0 && devScreenH > 0) {
+                AgentInput.configure(this::shellViaHdc, devScreenW, devScreenH);
+            }
+            return swipe
+                    ? AgentInput.swipe(x1, y1, x2, y2, durationMs)
+                    : AgentInput.click(x2, y2);
+        } catch (Throwable t) {
+            Log.info(TAG, "agent input failed, fallback to uitest: " + t);
+            return false;
+        }
+    }
+
+    /** 输入代理是否可用于流式触摸（会在需要时完成 configure；首次 configure 很快，不连接也不阻塞）。 */
+    private boolean agentTouchReady() {
+        if (!AgentInput.isEnabled()) return false;
+        if (haveDeviceSize && devScreenW > 0 && devScreenH > 0) {
+            AgentInput.configure(this::shellViaHdc, devScreenW, devScreenH);
+        }
+        return AgentInput.isReady();
     }
 
     /** 直接用我们自己的 hdc 执行 shell 命令（不经过 SDK，避免 hdc 服务不一致） */
@@ -5512,16 +5773,11 @@ public class SunFrame extends JFrame {
                 @Override public void onHover(int x, int y) { hoverMove(x, y); }
             });
             phoneWin.setMenuActions(new PhoneWindow.MenuActions() {
-                @Override public void onHdcKill() { forceHdcDisconnect(); }
                 @Override public void onQuality(String q) {
                     SwingUtilities.invokeLater(() -> { if (qualityBox != null) qualityBox.setSelectedItem(q); });
                 }
                 @Override public void onDisconnect() {
-                    SwingUtilities.invokeLater(() -> {
-                        PhoneWindow w = phoneWin;
-                        if (w != null) w.closeWindow();
-                        stopCapture();
-                    });
+                    SwingUtilities.invokeLater(() -> disconnectAll("纯享窗断开"));
                 }
                 @Override public String currentQuality() {
                     return qualityBox == null ? null : String.valueOf(qualityBox.getSelectedItem());
@@ -5537,6 +5793,11 @@ public class SunFrame extends JFrame {
                 }
                 @Override public void onNavBarChanged(boolean on) {
                     PREF.put("pureNav", on ? "true" : "false");
+                }
+                @Override public boolean isNavGestureOn() { return navGestureOn(); }
+                @Override public void onNavGestureChanged(boolean on) {
+                    PREF.put("navGestures", on ? "true" : "false");
+                    Log.info(TAG, "三大金刚手势模式 = " + on);
                 }
             });
             boolean restored = false;
@@ -5583,7 +5844,7 @@ public class SunFrame extends JFrame {
             if (x != null && !x.trim().isEmpty()) hist.add(x.trim());
         }
         // 固定候选（调试常用的那台手机）
-        for (String preset : new String[]{"192.168.1.100:37911", "192.168.1.100:38387"}) {
+        for (String preset : new String[]{"192.168.1.100:38387", "192.168.1.101:38387"}) {
             if (!hist.contains(preset)) hist.add(preset);
         }
         String last = PREF.get("streamAddr", "");
@@ -5725,7 +5986,7 @@ public class SunFrame extends JFrame {
                 cfg.setIp(h);
                 cfg.setImageScaleSize(1.0f);
                 cfg.setFrameRate(5);
-                cfg.setBitRate(2 * 1024 * 1024);
+                cfg.setBitRate(2);   // Mbps（SDK 单位，内部 <<20 转 bps）
                 cfg.setIFrameInterval(2000);
                 // 官方文档：setHdcPath 传 hdc 可执行文件的【完整路径】
                 try {

@@ -36,7 +36,8 @@ public class Device {
     @Override
     public String toString() {
         if (isRemoteDevice()) {
-            return ip + "-" + sn;
+            // 扫描发现的端点只有 ip:port、没有 SN，别显示成 "192.168.1.5:38387-"
+            return (sn == null || sn.isEmpty()) ? ip : ip + "-" + sn;
         }
         return sn;
     }

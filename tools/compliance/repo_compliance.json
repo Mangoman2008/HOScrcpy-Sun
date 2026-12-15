@@ -1,0 +1,47 @@
+{
+  "root": "D:\\HOScrcpy",
+  "scanned_files": 2265,
+  "excludes": [
+    ".m2repo",
+    ".gradle",
+    "node_modules",
+    "jdk-17",
+    "apache-maven-3.9.9",
+    "pylibs",
+    "opensource",
+    "_tmp",
+    "out",
+    "dist",
+    "backup",
+    "tools/git"
+  ],
+  "findings": [
+    {
+      "file": "sun/tools/cast/README.md",
+      "line": 7,
+      "rule": "B",
+      "match": "HarmonyMirror",
+      "severity": "WARNING",
+      "excerpt": "> 行为规格参考：[lxiol-star/HarmonyMirror-macOS](https://github.com/lxiol-star/HarmonyMirror-macOS) 公开 README 与 `tools/deveco_cast_bridge.py` 所描述的 hdc/gRPC 调用顺序（仅作为功能性"
+    },
+    {
+      "file": "verify/item1-input-agent/README.md",
+      "line": 10,
+      "rule": "B",
+      "match": "HarmonyMirror",
+      "severity": "WARNING",
+      "excerpt": "- 协议灵感来源：[https://github.com/lxiol-star/HarmonyMirror-macOS](https://github.com/lxiol-star/HarmonyMirror-macOS) 的**公开协议文档**（8 字节帧布局、命令字、归一化坐标、端口约定）。"
+    },
+    {
+      "file": "verify/item3-cast-eval/README.md",
+      "line": 7,
+      "rule": "B",
+      "match": "HarmonyMirror",
+      "severity": "WARNING",
+      "excerpt": "> 行为规格参考：[lxiol-star/HarmonyMirror-macOS](https://github.com/lxiol-star/HarmonyMirror-macOS) 公开 README 与 `tools/deveco_cast_bridge.py` 所描述的 hdc/gRPC 调用顺序（仅作为功能性"
+    }
+  ],
+  "violations": 0,
+  "warnings": 3,
+  "summary": "VIOLATIONS=0 WARNINGS=3"
+}

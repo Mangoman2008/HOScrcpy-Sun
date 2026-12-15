@@ -1,0 +1,34 @@
+{
+  "root": "D:\\HOScrcpy\\sun",
+  "scanned_files": 44,
+  "excludes": [],
+  "findings": [
+    {
+      "file": "tools/cast/README.md",
+      "line": 7,
+      "rule": "B",
+      "match": "HarmonyMirror",
+      "severity": "WARNING",
+      "excerpt": "> 行为规格参考：[lxiol-star/HarmonyMirror-macOS](https://github.com/lxiol-star/HarmonyMirror-macOS) 公开 README 与 `tools/deveco_cast_bridge.py` 所描述的 hdc/gRPC 调用顺序（仅作为功能性"
+    },
+    {
+      "file": "verify/item1-input-agent/README.md",
+      "line": 0,
+      "rule": "D",
+      "match": "MISSING",
+      "severity": "WARNING",
+      "excerpt": "出处 README 缺失（软检查，仅 WARNING）"
+    },
+    {
+      "file": "verify/item3-cast-eval/README.md",
+      "line": 0,
+      "rule": "D",
+      "match": "MISSING",
+      "severity": "WARNING",
+      "excerpt": "出处 README 缺失（软检查，仅 WARNING）"
+    }
+  ],
+  "violations": 0,
+  "warnings": 3,
+  "summary": "VIOLATIONS=0 WARNINGS=3"
+}

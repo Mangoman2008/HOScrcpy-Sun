@@ -49,7 +49,139 @@ public class HdcUtil {
             }
 
         }
+        // ★ 局域网主动扫描 + 历史成功地址缓存（默认开启；-Dsun.lanscan=false 关闭）。
+        //   已有设备时默认不主动扫描（不拖慢列表刷新）；-Dsun.lanscan.always=true 强制总扫。
+        appendLanScanDevices(list);
         return list;
+    }
+
+    /** 历史地址缓存目录：-Dsun.datadir 可覆盖；默认程序目录（沙箱/精简环境常写不了 user.home） */
+    private static java.nio.file.Path cacheDir() {
+        String dir = System.getProperty("sun.datadir", "");
+        if (dir != null && !dir.trim().isEmpty()) {
+            return java.nio.file.Paths.get(dir.trim());
+        }
+        return java.nio.file.Paths.get(System.getProperty("user.dir"), "sun-data");
+    }
+
+    /** 打开历史缓存；写不了程序目录时退回系统临时目录。 */
+    private static utils.discovery.AddressCache openCache() {
+        try {
+            return new utils.discovery.AddressCache(cacheDir());
+        } catch (Throwable t) {
+            java.nio.file.Path tmp = java.nio.file.Paths.get(
+                    System.getProperty("java.io.tmpdir", "."), "sun-data");
+            Log.info(TAG, "cache dir " + cacheDir() + " unusable (" + t.getMessage()
+                    + "), fallback to " + tmp);
+            return new utils.discovery.AddressCache(tmp);
+        }
+    }
+
+    /**
+     * 局域网扫描增强：历史成功地址优先探测 + 本机网段多端口探测。
+     * 只追加不替换 —— 原有"存过的 IP"结果集保持不变。
+     * 任何异常都吞掉（扫描是锦上添花，不能拖垮设备列表）。
+     */
+    private static void appendLanScanDevices(List<Device> list) {
+        if (!Boolean.parseBoolean(System.getProperty("sun.lanscan", "true"))) return;
+        if (!list.isEmpty() && !Boolean.getBoolean("sun.lanscan.always")) return;
+        try {
+            utils.discovery.AddressCache cache = openCache();
+            cache.load();
+            java.util.List<String> cidrs = new java.util.ArrayList<>();
+            String cidrProp = System.getProperty("sun.lanscan.cidr", "");
+            if (cidrProp != null && !cidrProp.trim().isEmpty()) {
+                for (String c : cidrProp.split("[,;\\s]+")) {
+                    if (!c.trim().isEmpty()) cidrs.add(c.trim());
+                }
+            } else {
+                cidrs.addAll(localSubnets());
+            }
+            java.util.List<Integer> ports = new java.util.ArrayList<>();
+            String portsProp = System.getProperty("sun.lanscan.ports", "");
+            if (portsProp != null && !portsProp.trim().isEmpty()) {
+                for (String p : portsProp.split("[,;\\s]+")) {
+                    try {
+                        int v = Integer.parseInt(p.trim());
+                        if (v > 0 && v < 65536) ports.add(v);
+                    } catch (NumberFormatException ignored) { }
+                }
+            } else if (System.getProperty("sun.lanscan.port") != null) {
+                ports.add(Integer.getInteger("sun.lanscan.port", 38387));   // 兼容旧参数
+            } else {
+                ports.addAll(utils.discovery.LanScanner.DEFAULT_PORTS);
+            }
+            if (ports.isEmpty()) ports.addAll(utils.discovery.LanScanner.DEFAULT_PORTS);
+            Log.info(TAG, "lan scan: subnets=" + cidrs + " ports=" + ports
+                    + " cached=" + cache.ranked().size());
+            utils.discovery.DiscoveryService svc = new utils.discovery.DiscoveryService(
+                    new utils.discovery.LanScanner(), cache, cidrs, ports, 300, 128);
+            for (String ep : svc.discover()) {
+                boolean exists = false;
+                for (Device d : list) {
+                    if (ep.equals(d.getIp()) || ep.equals(d.getSn())
+                            || ep.startsWith(d.getIp() + ":")) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    // ★ 扫描端点必须以 SN 形式存（Device(sn)）：本程序所有连接/去重/显示都按 getSn()
+                    //   当地址用；用 Device(ep, "") 会让 SN 为空 → 多个扫描结果被按 "" 去重成一个，
+                    //   且点连接时 tconn 目标为空。
+                    list.add(new Device(ep));
+                    Log.info(TAG, "lan scan discovered: " + ep);
+                }
+            }
+        } catch (Throwable t) {
+            Log.info(TAG, "lan scan skipped: " + t);
+        }
+    }
+
+    /** 连接成功时把地址记入历史缓存（下次发现时优先探测）。 */
+    public static void rememberAddress(String addr) {
+        if (addr == null || addr.trim().isEmpty()) return;
+        try {
+            utils.discovery.AddressCache cache = openCache();
+            cache.load();
+            cache.markSuccess(addr.trim());
+            cache.save();
+        } catch (Throwable t) {
+            Log.info(TAG, "remember address failed: " + t);
+        }
+    }
+
+    /** 本机 IPv4 所在 /24 网段（排除回环/虚拟网卡）；拿不到返回空列表。 */
+    private static java.util.List<String> localSubnets() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> nis =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (nis != null && nis.hasMoreElements()) {
+                java.net.NetworkInterface ni = nis.nextElement();
+                try {
+                    if (!ni.isUp() || ni.isLoopback()) continue;
+                    String nm = ni.getName().toLowerCase();
+                    if (nm.startsWith("docker") || nm.startsWith("veth") || nm.startsWith("vm")
+                            || nm.contains("virtual") || nm.contains("vethernet")
+                            || nm.contains("vbox") || nm.contains("tun") || nm.contains("tap")) {
+                        continue;
+                    }
+                    for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                        java.net.InetAddress a = ia.getAddress();
+                        if (a instanceof java.net.Inet4Address && a.isSiteLocalAddress()) {
+                            String ip = a.getHostAddress();
+                            int p = ip.lastIndexOf('.');
+                            if (p > 0) {
+                                String cidr = ip.substring(0, p) + ".0/24";
+                                if (!out.contains(cidr)) out.add(cidr);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) { }
+            }
+        } catch (Throwable ignored) { }
+        return out;
     }
 
     /** 找到可用的 hdc 可执行文件（优先工作目录 / target 下那个）

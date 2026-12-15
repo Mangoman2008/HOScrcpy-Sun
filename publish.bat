@@ -19,7 +19,8 @@ echo === 1/4 init and commit ===
 "%GIT%" config user.name "%OWNER%"
 "%GIT%" config user.email "%OWNER%@users.noreply.github.com"
 "%GIT%" add .
-"%GIT%" commit -m "HOScrcpy-Sun 0.136.46-navfix" >nul 2>nul
+set /p VER=<VERSION
+"%GIT%" commit -m "HOScrcpy-Sun !VER!" >nul 2>nul
 "%GIT%" branch -M main
 
 echo === 2/4 token ===

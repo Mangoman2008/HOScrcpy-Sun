@@ -18,16 +18,48 @@ public final class ProductCatalog {
         public final String product;    // HUAWEI Mate 70 RS 非凡大师
         public final String kind;       // phone / tablet / 2in1
         public final double inch;       // 6.9
-        public final int w, h;          // 2832 x 1316（物理像素）
+        public final int w, h;          // 主形态（直板整屏 / 折叠内屏 / 三屏展开）
+        public final int ow, oh;        // 次形态（折叠外屏 / 单屏），0 表示没有
+        public final String mainLabel;  // "内屏" / "展开" / ""
+        public final String subLabel;   // "外屏" / "单屏" / ""
 
         Info(String model, String product, String kind, double inch, int w, int h) {
+            this(model, product, kind, inch, w, h, 0, 0, "", "");
+        }
+
+        Info(String model, String product, String kind, double inch, int w, int h,
+             int ow, int oh, String mainLabel, String subLabel) {
             this.model = model; this.product = product; this.kind = kind;
             this.inch = inch; this.w = w; this.h = h;
+            this.ow = ow; this.oh = oh;
+            this.mainLabel = mainLabel == null ? "" : mainLabel;
+            this.subLabel = subLabel == null ? "" : subLabel;
+        }
+
+        /** 这块屏幕是否就是本机型（按实际视频分辨率匹配内/外屏） */
+        public boolean matches(int width, int height) {
+            return same(w, h, width, height) || (ow > 0 && same(ow, oh, width, height));
+        }
+
+        private static boolean same(int a, int b, int c, int d) {
+            return (a == c && b == d) || (a == d && b == c);
+        }
+
+        /** 按分辨率给出形态名：内屏/外屏/展开 */
+        public String modeOf(int width, int height) {
+            if (ow > 0 && same(ow, oh, width, height)) return subLabel.isEmpty() ? "外屏" : subLabel;
+            if (same(w, h, width, height)) return mainLabel.isEmpty() ? "" : mainLabel;
+            return "";
         }
 
         @Override public String toString() {
-            return product + " · " + (inch > 0 ? fmt(inch) + "\" · " : "")
-                    + Math.max(w, h) + "×" + Math.min(w, h);
+            String base = product + " · " + (inch > 0 ? fmt(inch) + "\" · " : "")
+                    + (mainLabel.isEmpty() ? "" : mainLabel + " ") + Math.max(w, h) + "×" + Math.min(w, h);
+            if (ow > 0) {
+                base += " / " + (subLabel.isEmpty() ? "外屏" : subLabel) + " "
+                        + Math.max(ow, oh) + "×" + Math.min(ow, oh);
+            }
+            return base;
         }
     }
 
@@ -39,6 +71,19 @@ public final class ProductCatalog {
     static {
         // 手机
         add("PLU-AL10", "HUAWEI Mate 70 RS 非凡大师", "phone", 6.9, 2832, 1316);
+        // 三折叠 Mate XT：三屏 2232×3184 / 双屏 2232×2048 / 单屏 2232×1008（官网规格）
+        addFold("GRT-AL00", "HUAWEI Mate XT 非凡大师", 10.2, 2232, 3184, 2232, 1008);
+        addFold("GRT-AL10", "HUAWEI Mate XT 非凡大师 典藏版", 10.2, 2232, 3184, 2232, 1008);
+        // 横向折叠 Mate X6：内屏 2440×2240 / 外屏 2440×1080
+        addFold("ICL-AL00", "HUAWEI Mate X6", 7.93, 2440, 2240, 2440, 1080);
+        addFold("ICL-AL10", "HUAWEI Mate X6 典藏版", 7.93, 2440, 2240, 2440, 1080);
+        // 横向折叠 Mate X5 / X3：内屏 2496×2224 / 外屏 2504×1080
+        addFold("ALT-AL00", "HUAWEI Mate X5", 7.85, 2496, 2224, 2504, 1080);
+        addFold("ALT-AL10", "HUAWEI Mate X5 典藏版", 7.85, 2496, 2224, 2504, 1080);
+        // 竖向折叠 Pocket 2：内屏 2690×1136 / 外屏 340×340（圆形小屏）
+        addFold("LEM-AL00", "HUAWEI Pocket 2", 6.94, 2690, 1136, 340, 340);
+        // 竖向折叠 Pura X：内屏 2120×1320 / 外屏 980×980
+        addFold("PUR-AL00", "HUAWEI Pura X", 6.3, 2120, 1320, 980, 980);
         // 折叠屏（横阔折）：内屏 7.7" 2584×1828 / 外屏 5.4" 1848×1264
         add("HOP-AL00", "HUAWEI Pura X Max", "fold", 7.7, 2584, 1828);
         add("HOP-AL10", "HUAWEI Pura X Max 典藏版", "fold", 7.7, 2584, 1828);
@@ -65,6 +110,14 @@ public final class ProductCatalog {
         DB.put(model.toUpperCase(), new Info(model, product, kind, inch, w, h));
     }
 
+    /** 折叠屏：内屏（展开）+ 外屏（折叠） */
+    private static void addFold(String model, String product, double inch,
+                                int innerW, int innerH, int outerW, int outerH) {
+        DB.put(model.toUpperCase(), new Info(model, product, "fold", inch,
+                innerW, innerH, outerW, outerH,
+                outerW > 0 ? "内屏" : "展开", "外屏"));
+    }
+
     /** 产品库没收录时：用 devicetype / 型号后缀 / 产品名 / 屏幕比例 综合判断手机还是平板 */
     public static String classify(String devicetype, String model, String productName, int w, int h) {
         String t = devicetype == null ? "" : devicetype.toLowerCase();
@@ -88,6 +141,15 @@ public final class ProductCatalog {
             return "phone";                      // 19.5:9 一类
         }
         return "unknown";
+    }
+
+    /** 按实际分辨率反查机型（适合折叠屏：内/外屏任一命中即可） */
+    public static Info byResolution(int w, int h) {
+        if (w <= 0 || h <= 0) return null;
+        for (Info i : DB.values()) {
+            if (i.matches(w, h)) return i;
+        }
+        return null;
     }
 
     /** 按型号查（不区分大小写）；查不到返回 null */
