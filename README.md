@@ -3,7 +3,7 @@
 基于视频流的 HarmonyOS NEXT 设备投屏工具：实时投屏、设备控制、控件结构树查看、抓屏快照。
 实测帧率基本持平真机，可用于远程真机 / 设备调试场景。
 
-![投屏界面](docs/02-live-mirroring-with-panel.png)
+![主窗口（已连接并投屏）](docs/02-main-window.png)
 
 ![控件结构树](docs/03-widget-tree.png)
 
@@ -34,6 +34,17 @@
 | 20M 命名配置 | `-Dsun.profile=20M`：45fps + 20Mbps，标题追加「· 20M」 |
 | 合规检查 | `tools/compliance/check_compliance.py`（GPL/复制污染/安全屏红线扫描） |
 | 投屏链路实验 | `tools/cast/`（libscreen_casting gRPC→TCP 临时桥，未接入主程序，仅供验证） |
+
+## 截图
+
+| 纯享「多屏协同」窗口 | ☰ 菜单 |
+|---|---|
+| ![](docs/03-pure-window.png) | ![](docs/06-menu.png) |
+
+![标题栏 + 三大金刚（局部放大）](docs/05-titlebar-nav.png)
+
+> 截图为 v0.136.75 实际运行画面（HUAWEI Mate 70 RS，计算器界面作演示）；
+> 设备地址/端口、手机状态栏通知等已打码（脱敏）。
 
 ---
 
